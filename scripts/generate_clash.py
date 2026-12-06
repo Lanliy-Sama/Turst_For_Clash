@@ -46,7 +46,6 @@ ACCESS_AUTH_URL = "https://{team}.cloudflareaccess.com/warp"
 ACCESS_DOMAIN_SUFFIX = ".cloudflareaccess.com"
 
 TOKEN_IN_URL = re.compile(r"[?&]token=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
-JWT_ONLY = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 CF_PEER_PUBLIC_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 MAX_CACHE_ENTRIES = 5
@@ -75,11 +74,15 @@ DEFAULT_CONFIG = {
     "rules": ["GEOIP,CN,DIRECT", f"MATCH,{GROUP_MAIN}"],
 }
 
-# 换取 JWT 时依次尝试的请求变体: Cloudflare 可能按 UA 区分客户端
+# 换 JWT 时依次尝试的请求变体(端点/头部差异)
 JWT_ATTEMPTS = [
-    ("curl", []),
-    ("okhttp UA", ["-A", "okhttp/3.12.1"]),
-    ("warp-cli UA", ["-A", "Warp/1.0"]),
+    ("标准 GET /warp", "{base}/warp", []),
+    ("okhttp UA", "{base}/warp", ["-A", "okhttp/3.12.1"]),
+    ("Accept: text/html", "{base}/warp",
+     ["-H", "Accept: text/html,application/xhtml+xml"]),
+    ("Accept: application/json", "{base}/warp", ["-H", "Accept: application/json"]),
+    ("结尾带斜杠", "{base}/warp/", []),
+    ("带 warp=true 参数", "{base}/warp?warp=true", []),
 ]
 
 
@@ -103,19 +106,15 @@ def normalize_team(value):
 
 
 def normalize_client_id(value):
-    """Client ID 原样保留(末尾 .access 属于 ID 本身), 只去掉空白与引号。
-
-    也兼容把整行 "CF-Access-Client-Id: xxx" 粘进来的情况。
-    """
+    """Client ID 原样保留(末尾 .access 属于 ID 本身), 去掉空白/引号/整行 header 前缀。"""
     text = (value or "").strip().strip("'\"").strip()
-    lowered = text.lower()
-    if lowered.startswith("cf-access-client-id:"):
+    if text.lower().startswith("cf-access-client-id:"):
         text = text.split(":", 1)[1].strip()
     return text
 
 
 def normalize_client_secret(value):
-    """Client Secret 原样保留, 去掉空白与引号/整行 header 前缀。"""
+    """Client Secret 原样保留, 去掉空白/引号/整行 header 前缀。"""
     text = (value or "").strip().strip("'\"").strip()
     if text.lower().startswith("cf-access-client-secret:"):
         text = text.split(":", 1)[1].strip()
@@ -126,14 +125,13 @@ def _curl_binary():
     exe = shutil.which("curl")
     if not exe:
         raise ZeroTrustError(
-            "未找到 curl。Windows 10 1803+ 自带 curl；Linux/macOS 一般已安装, "
-            "否则请先安装 curl。"
+            "未找到 curl。Windows 10 1803+ 自带 curl；Linux/macOS 一般已安装。"
         )
     return exe
 
 
 def curl(args, stdin_text=None, timeout=90):
-    """调用 curl, 返回 (stdout, stderr)。失败时抛 ZeroTrustError。"""
+    """调用 curl, 返回 stdout。失败时抛 ZeroTrustError。"""
     exe = _curl_binary()
     cmd = [exe, "-sS", "--max-time", "30", *args]
     try:
@@ -141,32 +139,27 @@ def curl(args, stdin_text=None, timeout=90):
             cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired:
-        raise ZeroTrustError(f"curl 超时: {' '.join(args[-1:])}") from None
+        raise ZeroTrustError("curl 超时") from None
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip()[:300]
         raise ZeroTrustError(f"curl 失败({proc.returncode}): {detail}")
-    return proc.stdout, proc.stderr
+    return proc.stdout
 
 
-def http_with_headers(url, header_lines, extra_args=None, want_body=True):
-    """GET 一次, 返回 (status, redirect_url, body)。
-
-    用临时文件承接 body: 既不污染 stdout, 也能在 Location 没有 token 时兜底查找。
-    """
+def http_with_headers(url, header_lines, extra_args=None):
+    """GET 一次(不跟随跳转), 返回 (status, redirect_url, body)。"""
     fd, body_path = tempfile.mkstemp(prefix="cfwarp-", suffix=".body")
     os.close(fd)
     try:
         args = ["-o", body_path, "-w", "%{http_code} %{redirect_url}",
                 "-H", "@-", *(extra_args or []), url]
-        out, _ = curl(args, stdin_text="\n".join(header_lines) + "\n")
+        out = curl(args, stdin_text="\n".join(header_lines) + "\n")
         status_s, _, redirect = out.strip().partition(" ")
         status = int(status_s) if status_s.isdigit() else 0
-        body = ""
-        if want_body:
-            try:
-                body = Path(body_path).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                body = ""
+        try:
+            body = Path(body_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = ""
         return status, redirect.strip(), body
     finally:
         try:
@@ -180,7 +173,7 @@ def post_json(url, header_lines, payload):
     body_text = json.dumps(payload)
     args = ["-w", "\n%{http_code}", "-X", "POST",
             "-H", "@-", "--data-binary", body_text, url]
-    out, _ = curl(args, stdin_text="\n".join(header_lines) + "\n")
+    out = curl(args, stdin_text="\n".join(header_lines) + "\n")
     text, sep, status_s = out.rpartition("\n")
     status = int(status_s) if status_s.isdigit() else 0
     if not sep:
@@ -211,46 +204,63 @@ def token_from_url(url):
 
 
 def fetch_access_jwt(team, client_id, client_secret):
-    """用 Service Token 换 60 秒有效的 Access JWT。
-
-    成功: 302 -> com.cloudflare.warp://<team>.cloudflareaccess.com/auth?token=<JWT>
-    失败: 403 + Access 错误页
-    其它: 说明凭据没被当成 Service Token 处理(未挂到 device enrollment 策略)
-    """
-    url = ACCESS_AUTH_URL.format(team=team)
+    """用 Service Token 换 60 秒有效的 Access JWT。"""
     headers = [
         f"CF-Access-Client-Id: {client_id}",
         f"CF-Access-Client-Secret: {client_secret}",
     ]
+    base = f"https://{team}.cloudflareaccess.com"
+
+    # 对照: 用一个明显错误的 Secret 打同一端点。
+    # 参考实现中错误凭据应返回 403; 若这里同样返回 302 登录页,
+    # 说明 Access 根本没在校验凭据, 问题在服务端配置而非代码。
+    wrong_headers = [
+        f"CF-Access-Client-Id: {client_id}",
+        f"CF-Access-Client-Secret: {'x' * max(len(client_secret), 8)}",
+    ]
+    w_status, w_redirect, _ = http_with_headers(f"{base}/warp", wrong_headers)
+    wrong_state = (w_status, urllib.parse.urlparse(w_redirect).path)
 
     notes = []
-    for label, extra in JWT_ATTEMPTS:
-        status, redirect, body = http_with_headers(url, headers, extra_args=extra)
+    real_state = None
+    for label, url_tpl, extra in JWT_ATTEMPTS:
+        status, redirect, body = http_with_headers(
+            url_tpl.format(base=base), headers, extra_args=extra
+        )
+        state = (status, urllib.parse.urlparse(redirect).path)
 
         token = token_from_url(redirect) or token_from_url(body)
         if token:
             print(f"  {label}: 已取得 Access JWT")
             return token
 
-        path = urllib.parse.urlparse(redirect).path or "(无跳转)"
         if status == 403:
             raise ZeroTrustError(
                 "Cloudflare Access 拒绝了该 Service Token (HTTP 403)。\n"
-                f"  跳转: {path}\n"
                 "  Client ID 或 Client Secret 不正确, 或该 Token 已被删除/过期。"
             )
-        notes.append(f"{label}: HTTP {status}, 跳转 {path}")
+        if real_state is None:
+            real_state = state
+        notes.append(f"{label}: HTTP {status}, 跳转 {state[1] or '(无跳转)'}")
 
+    same_as_wrong = real_state == wrong_state
     raise ZeroTrustError(
-        "未能取得 Access JWT, 说明 Access 没有把这个 Service Token 当作凭据处理。\n  "
+        "未能取得 Access JWT。\n  尝试结果:\n  "
         + "\n  ".join(notes)
-        + "\n  请确认(缺一不可):\n"
+        + f"\n  对照(错误 Secret): HTTP {wrong_state[0]}, 跳转 {wrong_state[1] or '(无跳转)'}"
+        + "\n  "
+        + ("正确凭据与错误凭据得到完全相同的响应 → Access 没有在校验这个 Service Token。\n"
+           if same_as_wrong
+           else "正确凭据与错误凭据的响应不同 → Token 已被识别但未通过校验。\n")
+        + "  服务端需要满足(缺一不可):\n"
         "  1) Zero Trust → Team & Resources → Devices → Management →\n"
         "     Device enrollment permissions → Manage → Policies\n"
-        "     存在一条 Action = Service Auth 的策略\n"
-        "  2) 该策略的 Include 选中了 Any Access Service Token 或这个具体 Token\n"
-        "  3) 该策略已加入 Device enrollment permissions 列表并点了 Save\n"
-        "  4) 这个 Service Token 属于团队 " + team + " 所在的 Zero Trust 组织"
+        "     有一条 Action = Service Auth 的策略\n"
+        "  2) 该策略 Include 选中 Any Access Service Token 或这个具体 Token\n"
+        "  3) 该策略已加入 Device enrollment permissions 列表并点 Save\n"
+        "  4) 该 Service Token 与团队 " + team + " 属于同一个 Cloudflare 账号\n"
+        "  5) 若组织绑定了自定义域名, 登录域名不是 <team>.cloudflareaccess.com,\n"
+        "     此时需要改用自定义域名"
     )
 
 
@@ -288,7 +298,6 @@ def register_device(team, client_id, client_secret):
     print("  正在用 Service Token 换取 Access JWT ...")
     jwt = fetch_access_jwt(team, client_id, client_secret)
 
-    # JWT 只有约 60 秒有效期, 立即注册
     print("  正在注册 Zero Trust 设备 ...")
     result = register_with_jwt(public_key, jwt)
 
@@ -308,7 +317,6 @@ def register_device(team, client_id, client_secret):
     peer_key = peer.get("public_key") or CF_PEER_PUBLIC_KEY
     endpoint = peer.get("endpoint") or {}
 
-    # 服务端回显的公钥应与本地一致, 否则说明密钥没被接受
     echoed = result.get("key")
     if echoed and echoed != public_key:
         raise ZeroTrustError("服务端未接受本地生成的公钥(回显不一致)")
@@ -386,12 +394,7 @@ def strip_port(address):
 
 
 def build_targets(endpoint):
-    """把服务端返回的 endpoint 展开成 (server, port) 列表。
-
-    endpoint 形如 {"host": "engage.cloudflareclient.com:2408",
-                   "v4": "162.159.193.5:0", "v6": "[2606:4700:100::a29f:c105]:0",
-                   "ports": [2408, 500, 1701, 4500]}
-    """
+    """把服务端返回的 endpoint 展开成 (server, port) 列表。"""
     targets = []
 
     host = str(endpoint.get("host") or "").strip()
@@ -511,7 +514,10 @@ def main():
     num_proxies = max(1, num_proxies)
 
     print(f"[1/3] 获取设备凭据 (Zero Trust 团队 {team}, force_new={force_new})")
-    entry = pick_device(force_new, team, client_id, client_secret)
+    try:
+        entry = pick_device(force_new, team, client_id, client_secret)
+    except ZeroTrustError as exc:
+        raise SystemExit(f"Zero Trust 接入失败:\n{exc}") from None
 
     print("[2/3] 生成 WireGuard 节点")
     proxies = build_proxies(entry, num_proxies)
@@ -531,7 +537,7 @@ def main():
     OUTPUT_FILE.write_text(header + body, encoding="utf-8")
 
     print(f"完成: {OUTPUT_FILE} ({len(proxies)} 个节点, "
-          f"设备 ID {entry['device_id']})")
+          f"设备 ID {entry['device_id']}")
 
 
 if __name__ == "__main__":
