@@ -7,17 +7,18 @@
 1. 读取缓存 (cache/keys.json) 复用已注册的设备; 未命中或指定 --force-new-keys
    时调用 Cloudflare 注册 API 注册新设备。
 2. 若设置了 Zero Trust 相关变量 (CF_ORGANIZATION / CF_CLIENT_ID / CF_API_KEY),
-   先用 Service Token 向团队接入页换取短期 JWT 并带在注册请求头中,
+   先用 Service Token 向团队接入页换取短期 JWT, 再带在注册请求头中,
    设备即加入对应 Zero Trust 团队; 否则注册普通 WARP 设备。
 3. 用设备凭据生成一批 WireGuard 节点(不同 WARP 边缘 IP / 端口),
    写入 output/clash.yaml 并提交回仓库, 形成固定订阅地址。
 
 环境变量:
 CF_ORGANIZATION Zero Trust 团队名 (即 xxx.cloudflareaccess.com 中的 xxx), 可选
-CF_CLIENT_ID Zero Trust Service Token 的 Client ID, 团队接入时必填
+CF_CLIENT_ID Zero Trust Service Token 的 Client ID (含 .access), 团队接入时必填
 CF_API_KEY Zero Trust Service Token 的 Client Secret, 团队接入时必填
 NUM_PROXIES 生成的节点数量, 默认 16
-CF_API_BASE 注册 API 地址, 默认 https://api.cloudflareclient.com/v0a4005/reg
+CF_API_BASE 消费者版注册 API 地址
+CF_ZT_API_BASE Zero Trust 设备注册 API 地址
 """
 
 import base64
@@ -43,9 +44,15 @@ TEMPLATE_FILE = ROOT / "config" / "template.yml"
 API_BASE = os.environ.get(
     "CF_API_BASE", "https://api.cloudflareclient.com/v0a4005/reg"
 ).rstrip("/")
-# Zero Trust 团队接入页: 用 Service Token 访问后, 页面中带有短期 JWT
+# Zero Trust 设备使用专用注册终点(消费者版终点不接受 CF-Access-Jwt-Assertion)
+ZT_API_BASE = os.environ.get(
+    "CF_ZT_API_BASE", "https://zero-trust-client.cloudflareclient.com/v0a5721/reg"
+).rstrip("/")
+# Zero Trust 团队接入页: 用 Service Token 访问后, 302 响应的 Set-Cookie/Location 中带短期 JWT
 ACCESS_AUTH_URL = "https://{organization}.cloudflareaccess.com/warp"
 JWT_PATTERN = re.compile(r"token=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+JWT_ONLY_PATTERN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+ACCESS_DOMAIN_SUFFIX = ".cloudflareaccess.com"
 
 # Cloudflare WARP 服务端固定公钥(API 返回 peers 时以返回值优先)
 CF_PEER_PUBLIC_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -94,6 +101,37 @@ DEFAULT_CONFIG = {
 
 # ---------------------------------------------------------------- 设备注册 ----
 
+def normalize_organization(value):
+    """把 CF_ORGANIZATION 统一成团队名。
+
+    允许用户直接粘贴完整域名 (xxx.cloudflareaccess.com) 或带协议/路径的 URL,
+    避免拼出 xxx.cloudflareaccess.com.cloudflareaccess.com。
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if "//" in text:
+        text = text.split("//", 1)[1]
+    text = text.split("/", 1)[0].strip().rstrip(".")
+    lowered = text.lower()
+    # 用户可能重复粘贴了后缀, 循环剥离
+    while lowered.endswith(ACCESS_DOMAIN_SUFFIX):
+        text = text[: -len(ACCESS_DOMAIN_SUFFIX)].strip().rstrip(".")
+        lowered = text.lower()
+    return text
+
+
+def normalize_client_id(value):
+    """清洗 Service Token 的 Client ID。
+
+    Client ID 形如 88bf3b6d86161464f6509f7219099e57.access, 末尾的 .access 是它
+    自身的一部分, 必须原样发送; 去掉后 Cloudflare 会认为凭据无效并返回登录页。
+    这里只去掉空白和粘贴时可能带上的引号。
+    """
+    text = (value or "").strip().strip("'\"").strip()
+    return text
+
+
 def generate_keypair():
     """生成 X25519 密钥对并做 RFC7748 私钥钳位, 返回 base64 字符串。"""
     raw = bytearray(X25519PrivateKey.generate().private_bytes_raw())
@@ -108,8 +146,45 @@ def generate_keypair():
     )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟随重定向。
+
+    Service Token 通过认证后, 团队接入页会 302 到 com.cloudflare.warp://...?token=JWT,
+    这不是 http(s) URL, 自动跟随会失败或绕到登录页, 所以这里手动处理 302 响应。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _jwt_from_set_cookie(headers):
+    """从 Set-Cookie 里取 CF_Authorization 的 JWT。"""
+    try:
+        cookies = headers.get_all("Set-Cookie") or []
+    except AttributeError:
+        return None
+    for raw in cookies:
+        for part in raw.split(";"):
+            entry = part.strip()
+            if entry.startswith("CF_Authorization="):
+                value = entry.split("=", 1)[1].strip()
+                if looks_like_jwt(value):
+                    return value
+    return None
+
+
+def looks_like_jwt(token):
+    """粗判是否为三段式 base64url JWT。"""
+    token = (token or "").strip()
+    return len(token) >= 32 and JWT_ONLY_PATTERN.fullmatch(token) is not None
+
+
 def fetch_team_jwt(organization, client_id, client_secret):
-    """用 Service Token 访问团队接入页, 从中取出短期 JWT (即 CF-Access-Jwt-Assertion)。"""
+    """用 Service Token 换取设备注册用的短期 JWT (即 CF-Access-Jwt-Assertion)。
+
+    Client ID 必须原样发送(含 .access 后缀)。认证通过时 Cloudflare 在 302 响应的
+    Set-Cookie 里下发 CF_Authorization=<JWT>; 若被拒绝则返回登录页, 页面中没有 token。
+    """
     req = urllib.request.Request(
         ACCESS_AUTH_URL.format(organization=organization),
         headers={
@@ -118,82 +193,217 @@ def fetch_team_jwt(organization, client_id, client_secret):
             "User-Agent": "okhttp/3.12.1",
         },
     )
-    hint = ("请检查 CF_ORGANIZATION / CF_CLIENT_ID / CF_API_KEY 是否正确, 并确认该 Service "
-            "Token 已被允许注册 WARP (见 README 的 Zero Trust 配置步骤)")
+    hint = ("请检查 CF_ORGANIZATION / CF_CLIENT_ID / CF_API_KEY 是否正确; Client ID 必须"
+            "原样填写(含末尾的 .access), Client Secret 需完整(旧格式 64 位十六进制, "
+            "新格式 cfast_ 开头); 并确认该 Access 应用策略中包含 Action 为 Service Auth "
+            "的规则且覆盖了这个 Service Token")
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = resp.read().decode(errors="replace")
-            final_url = resp.geturl()
+        with opener.open(req, timeout=30) as resp:
+            headers, body = resp.headers, resp.read().decode(errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:200]
-        raise SystemExit(f"访问团队接入页失败 HTTP {exc.code}: {detail}\n{hint}") from None
+        if exc.code not in (301, 302, 303, 307, 308):
+            raise SystemExit(f"访问团队接入页失败 HTTP {exc.code}: {detail}\n{hint}") from None
+        headers, body = exc.headers, detail
     except urllib.error.URLError as exc:
         raise SystemExit(f"访问团队接入页失败: {exc}\n{hint}") from None
 
-    match = JWT_PATTERN.search(body) or JWT_PATTERN.search(final_url)
-    if not match:
-        raise SystemExit(f"团队接入页中没有找到 JWT。\n{hint}")
-    return match.group(1)
-
-
-def register_device(organization, client_id, client_secret):
-    """调用 Cloudflare 注册 API, 返回设备凭据字典。"""
-    private_key, public_key = generate_keypair()
-    install_id = base64.b64encode(os.urandom(12)).decode()
-    body = {
-        "key": public_key,
-        "install_id": install_id,
-        "fcm_token": f"{install_id}:APA91b{base64.b64encode(os.urandom(110)).decode()}",
-        "tos": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-        "model": "PC",
-        "type": "Android",
-        "locale": "en_US",
-        "warp_enabled": True,
-    }
-    data = json.dumps(body).encode()
-    headers = {
-        "Content-Type": "application/json; charset=UTF-8",
-        "User-Agent": "okhttp/3.12.1",
-        "Connection": "Keep-Alive",
-    }
-    # Zero Trust (Team) 接入: Service Token 换取的 JWT 放在请求头中
-    if organization:
-        headers["CF-Access-Jwt-Assertion"] = fetch_team_jwt(
-            organization, client_id, client_secret
+    token = _jwt_from_set_cookie(headers)
+    if not token:
+        match = JWT_PATTERN.search(body) or JWT_PATTERN.search(headers.get("Location") or "")
+        if match:
+            token = match.group(1)
+    if not token:
+        # 输出足够定位问题的信息, 但不打印凭据本身
+        status = getattr(headers, "status", None) or "?"
+        location = headers.get("Location") or "(无)"
+        has_auth_cookie = "CF_Authorization" in (str(headers.get_all("Set-Cookie") or ""))
+        page = "登录页(Access 拒绝了该 Service Token)" if (
+            "/cdn-cgi/access/" in body or "sign in" in body.lower()
+        ) else (body[:160].replace("\n", " ") or "(空)")
+        raise SystemExit(
+            "团队接入页中没有找到 JWT。\n"
+            f"  HTTP 状态: {status}\n"
+            f"  Location: {location[:120]}\n"
+            f"  Set-Cookie 含 CF_Authorization: {has_auth_cookie}\n"
+            f"  页面特征: {page}\n"
+            f"{hint}"
         )
+    return token
 
-    last_error = None
+
+class RegisterError(Exception):
+    """注册请求失败(携带 HTTP 状态, 便于决定是否回退到另一个终点)。"""
+
+    def __init__(self, code, detail):
+        super().__init__(f"HTTP {code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
+def _post_json(url, body, headers):
+    """POST JSON, 对 429/5xx 按 Retry-After 重试。
+
+    成功返回解析后的响应; 4xx 抛 RegisterError(不重试), 重试耗尽也抛 RegisterError。
+    """
+    data = json.dumps(body).encode()
+    last = RegisterError(0, "未知错误")
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            req = urllib.request.Request(API_BASE, data=data, headers=headers, method="POST")
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=30) as resp:
-                result = json.loads(resp.read().decode())
-                break
+                return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
+            last = RegisterError(exc.code, detail)
             if exc.code == 429 or exc.code >= 500:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 try:
                     delay = max(5, int(retry_after))
                 except (TypeError, ValueError):
                     delay = min(60, 5 * attempt)
-                last_error = f"HTTP {exc.code}: {detail}"
-                print(f" 注册被限流/服务端错误, {delay}s 后重试 ({attempt}/{MAX_RETRIES})")
+                print(f"  注册被限流/服务端错误, {delay}s 后重试 ({attempt}/{MAX_RETRIES})")
                 time.sleep(delay)
                 continue
-            raise SystemExit(f"注册失败 HTTP {exc.code}: {detail}") from None
+            raise last
         except urllib.error.URLError as exc:
-            last_error = str(exc)
-            print(f" 网络错误, {5 * attempt}s 后重试 ({attempt}/{MAX_RETRIES})")
+            last = RegisterError(0, str(exc))
+            print(f"  网络错误, {5 * attempt}s 后重试 ({attempt}/{MAX_RETRIES})")
             time.sleep(5 * attempt)
+    raise last
+
+
+def _register_zero_trust(public_key, tos, jwt):
+    """Zero Trust 注册: 先试专用终点, 失败再回退到消费者版终点(均带 JWT 头)。
+
+    两种终点在社区实现中都存在, 依次尝试可避免单一终点变更导致整体失败。
+    """
+    zt_body = {
+        "key": public_key,
+        "key_type": "curve25519",
+        "tunnel_type": "wireguard",
+        "install_id": "",
+        "fcm_token": "",
+        "model": "PC",
+        "type": "PC",
+        "serial_number": os.urandom(8).hex(),
+        "locale": "en_US",
+        "tos": tos,
+    }
+    consumer_body = {
+        "key": public_key,
+        "install_id": base64.b64encode(os.urandom(12)).decode(),
+        "fcm_token": "",
+        "tos": tos,
+        "model": "PC",
+        "type": "PC",
+        "locale": "en_US",
+        "warp_enabled": True,
+    }
+
+    attempts = [
+        ("zero-trust-client 专用终点", ZT_API_BASE, zt_body,
+         {"CF-Client-Version": "a-2.5.8-5721"}),
+        ("消费者版终点", API_BASE, consumer_body, {}),
+    ]
+    errors = []
+    for label, url, body, extra in attempts:
+        headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "User-Agent": "okhttp/3.12.1",
+            "Connection": "Keep-Alive",
+            "Accept": "application/json",
+            "CF-Access-Jwt-Assertion": jwt,
+            **extra,
+        }
+        try:
+            result = _post_json(url, body, headers)
+        except RegisterError as exc:
+            errors.append(f"{label}: {exc}")
+            print(f"  {label} 注册失败 ({exc.code or '网络'}), 尝试下一个终点")
+            continue
+        print(f"  已通过{label}完成注册")
+        return result, url
+
+    raise SystemExit(
+        "Zero Trust 设备注册失败, 两个终点均未成功:\n  "
+        + "\n  ".join(errors)
+        + "\n常见原因: 该 Service Token 未被允许注册设备(需在 Zero Trust 控制台把 "
+          "Service Token 加入 Access 应用的 Service Auth 策略), 或团队名 / 客户端 ID 有误。"
+    )
+
+
+def register_device(organization, client_id, client_secret):
+    """注册设备并返回凭据字典。
+
+    普通 WARP 走消费者版注册终点; Zero Trust 设备把 Service Token 换取的
+    JWT 放在 CF-Access-Jwt-Assertion 请求头中注册。
+    """
+    private_key, public_key = generate_keypair()
+    tos = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    if organization:
+        jwt = fetch_team_jwt(organization, client_id, client_secret)
+        result, _ = _register_zero_trust(public_key, tos, jwt)
     else:
-        raise SystemExit(f"注册失败(已重试 {MAX_RETRIES} 次): {last_error}")
+        install_id = base64.b64encode(os.urandom(12)).decode()
+        body = {
+            "key": public_key,
+            "install_id": install_id,
+            "fcm_token": f"{install_id}:APA91b{base64.b64encode(os.urandom(110)).decode()}",
+            "tos": tos,
+            "model": "PC",
+            "type": "Android",
+            "locale": "en_US",
+            "warp_enabled": True,
+        }
+        headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "User-Agent": "okhttp/3.12.1",
+            "Connection": "Keep-Alive",
+            "Accept": "application/json",
+        }
+        try:
+            result = _post_json(API_BASE, body, headers)
+        except RegisterError as exc:
+            raise SystemExit(f"注册失败 {exc}") from None
 
     config = result.get("config") or {}
+
+    # 部分注册响应不带 config(常见于 Zero Trust), 需用设备 token 再 GET 一次
+    if not (config.get("peers") and (config.get("interface") or {}).get("addresses")):
+        device_id, device_token = result.get("id"), result.get("token")
+        if device_id and device_token:
+            fetch_base = (ZT_API_BASE if organization else API_BASE).rsplit("/reg", 1)[0]
+            try:
+                req = urllib.request.Request(
+                    f"{fetch_base}/reg/{device_id}",
+                    headers={
+                        "Accept": "application/json",
+                        "Authorization": f"Bearer {device_token}",
+                        "User-Agent": "okhttp/3.12.1",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    fetched = json.loads(resp.read().decode())
+                if fetched.get("config"):
+                    result = fetched
+                    config = fetched["config"]
+                    print("  注册响应不含配置, 已通过设备 token 取回")
+            except (urllib.error.HTTPError, urllib.error.URLError,
+                    json.JSONDecodeError) as exc:
+                print(f"  取回设备配置失败(继续使用注册响应): {exc}")
+
+    # 消费者版设备必须带 reserved(由 config.client_id 解码);
+    # Zero Trust 设备可能不返回 client_id, 此时不带 reserved 也能连接。
     reserved_b64 = config.get("client_id")
-    if not reserved_b64:
+    if reserved_b64:
+        reserved = list(base64.b64decode(reserved_b64))
+    elif organization:
+        reserved = []
+    else:
         raise SystemExit("注册响应缺少 client_id, 无法构造 reserved 字段")
-    reserved = list(base64.b64decode(reserved_b64))
 
     interface = config.get("interface") or {}
     addresses = interface.get("addresses") or {}
@@ -216,6 +426,7 @@ def register_device(organization, client_id, client_secret):
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
+
 # ------------------------------------------------------------------- 缓存 ----
 
 def load_cache():
@@ -225,7 +436,7 @@ def load_cache():
         data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
     except (json.JSONDecodeError, OSError):
-        print(" 缓存文件损坏, 忽略并重新注册")
+        print("  缓存文件损坏, 忽略并重新注册")
         return []
 
 
@@ -246,17 +457,17 @@ def pick_device(force_new, organization, client_id, client_secret):
         candidates = [
             e for e in load_cache()
             if e.get("organization") == (organization or "")
-            and e.get("private_key") and e.get("reserved")
+            and e.get("private_key") and "reserved" in e
         ]
         if candidates:
             entry = random.choice(candidates)
-            print(f" 复用缓存设备 {entry.get('device_id') or '(无 ID)'} "
+            print(f"  复用缓存设备 {entry.get('device_id') or '(无 ID)'} "
                   f"(注册于 {entry.get('created_at')})")
             return entry, False
 
-    print(" 正在注册新设备 ...")
+    print("  正在注册新设备 ...")
     entry = register_device(organization, client_id, client_secret)
-    print(f" 注册成功, 设备 ID: {entry['device_id']}")
+    print(f"  注册成功, 设备 ID: {entry['device_id']}")
     entries = load_cache()
     entries.append(entry)
     save_cache(entries)
@@ -304,7 +515,8 @@ def build_proxies(entry, count):
             "private-key": entry["private_key"],
             "public-key": entry["peer_public_key"],
             "allowed-ips": ["0.0.0.0/0", "::/0"],
-            "reserved": list(entry["reserved"]),  # 每个节点独立副本, 避免 YAML 锚点/别名
+            # 每个节点独立副本, 避免 YAML 锚点/别名; Zero Trust 设备无 reserved 时省略
+            **({"reserved": list(entry["reserved"])} if entry.get("reserved") else {}),
             "mtu": 1280,
             "udp": True,
         })
@@ -339,16 +551,22 @@ def main():
         pass
 
     force_new = "--force-new-keys" in sys.argv[1:]
-    organization = os.environ.get("CF_ORGANIZATION", "").strip()
-    client_id = os.environ.get("CF_CLIENT_ID", "").strip()
+    raw_organization = os.environ.get("CF_ORGANIZATION", "").strip()
+    organization = normalize_organization(raw_organization)
+    client_id = normalize_client_id(os.environ.get("CF_CLIENT_ID", ""))
     client_secret = os.environ.get("CF_API_KEY", "").strip()
 
+    if raw_organization and not organization:
+        raise SystemExit("CF_ORGANIZATION 无法解析出团队名, 请填写 xxx.cloudflareaccess.com "
+                         "中的 xxx (也可以直接粘贴完整域名)")
     if organization and not (client_id and client_secret):
         raise SystemExit("设置了 CF_ORGANIZATION 时, 必须同时提供 CF_CLIENT_ID 和 CF_API_KEY "
                          "(Zero Trust Service Token)")
     if not organization and (client_id or client_secret):
         raise SystemExit("提供了 CF_CLIENT_ID / CF_API_KEY 时, 必须同时设置 CF_ORGANIZATION "
                          "(Zero Trust 团队名)")
+    if organization and organization != raw_organization:
+        print(f"  已从 CF_ORGANIZATION 中提取团队名: {organization}")
 
     try:
         num_proxies = int(os.environ.get("NUM_PROXIES", "16"))

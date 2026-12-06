@@ -35,13 +35,14 @@ jobs:
 
     - name: Generate Clash config
       env:
-        # Zero Trust 团队名(xxx.cloudflareaccess.com 中的 xxx), 留空则注册普通 WARP
-        CF_ORGANIZATION: ${{ vars.CF_ORGANIZATION }}
-        # Zero Trust Service Token 的 Client ID
-        CF_CLIENT_ID: ${{ vars.CF_CLIENT_ID }}
-        # Zero Trust Service Token 的 Client Secret (优先 Secrets, 未设置时回退到 Variables)
+        # Zero Trust 团队名 (xxx.cloudflareaccess.com 中的 xxx), 留空则注册普通 WARP
+        # 放 Variables 或 Secrets 都可以
+        CF_ORGANIZATION: ${{ vars.CF_ORGANIZATION || secrets.CF_ORGANIZATION }}
+        # Service Token 的 Client ID (必须原样填, 含末尾的 .access)
+        CF_CLIENT_ID: ${{ vars.CF_CLIENT_ID || secrets.CF_CLIENT_ID }}
+        # Service Token 的 Client Secret (建议放 Secrets, 避免明文)
         CF_API_KEY: ${{ secrets.CF_API_KEY || vars.CF_API_KEY }}
-        # 生成的节点数量, 可选, 不设置时默认 16
+        # 生成的节点数量, 可选, 不设置时默认 16 (上限 53)
         NUM_PROXIES: ${{ vars.NUM_PROXIES }}
         # 手动运行时勾选 force_new_keys 则注册新设备
         FORCE_NEW_KEYS: ${{ inputs.force_new_keys }}
@@ -56,6 +57,7 @@ jobs:
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        mkdir -p output cache
         git add output/clash.yaml cache/keys.json
         if git diff --cached --quiet; then
           echo "配置无变化, 跳过提交"
