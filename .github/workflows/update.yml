@@ -7,6 +7,10 @@ on:
         description: "强制注册新设备 (不复用缓存中的设备)"
         type: boolean
         default: false
+      diagnose:
+        description: "仅诊断 Zero Trust 凭据与策略(不注册设备)"
+        type: boolean
+        default: false
   schedule:
     # 每 12 小时刷新一次(UTC)
     - cron: "0 */12 * * *"
@@ -46,7 +50,12 @@ jobs:
         NUM_PROXIES: ${{ vars.NUM_PROXIES }}
         # 手动运行时勾选 force_new_keys 则注册新设备
         FORCE_NEW_KEYS: ${{ inputs.force_new_keys }}
+        DIAGNOSE: ${{ inputs.diagnose }}
       run: |
+        if [ "$DIAGNOSE" = "true" ]; then
+          python scripts/generate_clash.py --diagnose
+          exit 0
+        fi
         if [ "$FORCE_NEW_KEYS" = "true" ]; then
           python scripts/generate_clash.py --force-new-keys
         else
@@ -54,6 +63,7 @@ jobs:
         fi
 
     - name: Commit and push
+      if: ${{ inputs.diagnose != true }}
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
