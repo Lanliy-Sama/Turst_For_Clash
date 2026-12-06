@@ -1,0 +1,65 @@
+name: Update Clash Config
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_new_keys:
+        description: "强制注册新设备 (不复用缓存中的设备)"
+        type: boolean
+        default: false
+  schedule:
+    # 每 12 小时刷新一次(UTC)
+    - cron: "0 */12 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-clash
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: pip install -r requirements.txt
+
+    - name: Generate Clash config
+      env:
+        # Zero Trust 团队名(xxx.cloudflareaccess.com 中的 xxx), 留空则注册普通 WARP
+        CF_ORGANIZATION: ${{ vars.CF_ORGANIZATION }}
+        # Zero Trust Service Token 的 Client ID
+        CF_CLIENT_ID: ${{ vars.CF_CLIENT_ID }}
+        # Zero Trust Service Token 的 Client Secret (优先 Secrets, 未设置时回退到 Variables)
+        CF_API_KEY: ${{ secrets.CF_API_KEY || vars.CF_API_KEY }}
+        # 生成的节点数量, 可选, 不设置时默认 16
+        NUM_PROXIES: ${{ vars.NUM_PROXIES }}
+        # 手动运行时勾选 force_new_keys 则注册新设备
+        FORCE_NEW_KEYS: ${{ inputs.force_new_keys }}
+      run: |
+        if [ "$FORCE_NEW_KEYS" = "true" ]; then
+          python scripts/generate_clash.py --force-new-keys
+        else
+          python scripts/generate_clash.py
+        fi
+
+    - name: Commit and push
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add output/clash.yaml cache/keys.json
+        if git diff --cached --quiet; then
+          echo "配置无变化, 跳过提交"
+        else
+          git commit -m "chore: 更新 Clash 订阅 $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git push
+        fi
