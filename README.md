@@ -47,15 +47,27 @@ Service Token 在 Zero Trust 控制台 **Access controls → Service credentials
 
 **1. 设备注册权限里要有 Service Auth 策略**
 
-打开 **Access controls → Applications**，找到类型为 `WARP` 的应用
-（即设备接入 / Device enrollment 应用），在 **Policies** 中确认存在一条：
+> 注意路径：Service Auth 策略加在 **Device enrollment permissions** 里，
+> **不是**加在 Access applications 的 Policies 里。加错位置是「找不到 JWT」最常见的原因。
 
-- **Action** = `Service Auth`
-- **Include** 规则包含 `Service Token`，并选中你创建的那个 Token
-  （也可用 **Service Token Tag** 选择器匹配带相同 tag 的 Token）
+1. Zero Trust 控制台 → **Team & Resources → Devices**，切到 **Management** 标签页
+2. 在 **Device enrollment permissions** 区块点 **Manage**
+3. 进入 **Policies** 标签 → **Create new policy**
+4. **Action** 选 `Service Auth`
+5. **Selector** 二选一：
+   - `Any Access Service Token`（允许所有 Service Token），或
+   - `Service Token` → 选中你创建的那个
 
-关键点：**`Allow` 策略不能替代 `Service Auth`**。接入成功的设备在
-**Team & Resources → Devices** 里会显示邮箱 `non_identity@<团队名>.cloudflareaccess.com`。
+   | Rule Action  | Rule type | Selector      | Value         |
+   |--------------|-----------|---------------|---------------|
+   | Service Auth | Include   | Service Token | `<Token 名称>` |
+
+6. 保存策略
+7. 回到 **Device enrollment permissions**，把新策略**加入权限列表**
+8. 点 **Save**
+
+注意：`Allow` 策略不能替代 `Service Auth`。注册成功的设备会出现在
+**Team & Resources → Devices**，邮箱为 `non_identity@<团队名>.cloudflareaccess.com`。
 
 **2. 凭据必须完整**
 
@@ -64,13 +76,13 @@ Service Token 在 Zero Trust 控制台 **Access controls → Service credentials
 | Client ID | `10d236528f8f17da4b63960162e9d102.access` | 末尾 `.access` 属于 ID 本身，**不能删** |
 | Client Secret | 64 位十六进制，或新格式 `cfast_` 开头 | 只在创建时显示一次，复制不全最常见 |
 
-**怎么判断卡在哪一步**：脚本失败时会打印
-`HTTP 状态` / `Location` / `Set-Cookie 含 CF_Authorization` / `页面特征`。
+**怎么判断卡在哪一步**：Action 勾选 `diagnose` 会运行 `scripts/diagnose.py`，
+打印凭据形态和两个端点（带/不带 Service Token）的响应。
 
-- `Location` 指向 `/cdn-cgi/access/login/...` → 策略缺失或凭据不对（本节两条）
-- `Set-Cookie` 里有 `CF_Authorization` 但仍失败 → 是后续注册终点问题，不是凭据问题
+- 带凭据与不带凭据的响应**完全相同** → Access 没认可这个 Token，就是本节第 1、2 条的问题
+- 带凭据的响应**不同**（例如拿到 `CF_Authorization`） → 凭据已通过，问题在注册终点
 
-脚本不会打印凭据本身。
+脚本不会打印凭据内容。
 
 ## 工作原理
 
@@ -100,6 +112,7 @@ Service Token 在 Zero Trust 控制台 **Access controls → Service credentials
 pip install -r requirements.txt
 python scripts/generate_clash.py            # 普通 WARP
 CF_ORGANIZATION=xxx CF_CLIENT_ID=... CF_API_KEY=... python scripts/generate_clash.py
+python scripts/diagnose.py                  # 诊断 Zero Trust 凭据
 ```
 
 ## 自定义规则/分组
@@ -112,6 +125,7 @@ CF_ORGANIZATION=xxx CF_CLIENT_ID=... CF_API_KEY=... python scripts/generate_clas
 ```
 .github/workflows/update.yml   # 定时生成并提交配置
 scripts/generate_clash.py      # 注册设备 + 生成 Clash 配置
+scripts/diagnose.py            # 诊断 Zero Trust 凭据
 config/template.yml            # 可选的自定义配置模板
 output/clash.yaml              # 生成的订阅（固定 URL 托管点）
 cache/keys.json                # 设备凭据缓存

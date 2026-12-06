@@ -1,20 +1,17 @@
 # -*- coding: utf-8 -*-
 """诊断 Cloudflare Zero Trust 的 Service Token 能否用于 WARP 设备接入。
 
-只读取并打印“凭据形态”和几个端点的探测结果, 绝不打印凭据内容。
+只读取并打印“凭据形态”和端点的探测结果, 绝不打印凭据内容。
 
 用法:
   set CF_ORGANIZATION=xxx & set CF_CLIENT_ID=... & set CF_API_KEY=...
   python scripts/diagnose.py
 
-判读:
-  get-identity 返回 200 且邮箱是 non_identity@<团队>.cloudflareaccess.com
-      → Service Token 有效, 问题在 WARP 应用的设备注册权限(需 Service Auth 策略并覆盖该 Token)
-  get-identity 也 302 到 /cdn-cgi/access/login/
-      → 凭据无效: Client ID 不完整、Client Secret 不完整/已失效, 或填成了 API Token
+关键判据: 带凭据与不带凭据的 GET /warp 响应是否相同
+  相同 → Access 没有把这个 Token 关联到任何策略
+  不同 → 凭据已被识别, 问题在后续注册步骤
 """
 
-import json
 import os
 import re
 import sys
@@ -25,7 +22,7 @@ ACCESS_DOMAIN_SUFFIX = ".cloudflareaccess.com"
 
 
 def describe_secret(value):
-    """描述 Client Secret 的形态(绝不打印内容), 用于判断是否填错了密钥类型。"""
+    """描述 Client Secret 的形态(绝不打印内容)。"""
     v = (value or "").strip()
     if not v:
         return "空"
@@ -124,14 +121,14 @@ def main():
         "CF-Access-Client-Secret": secret,
         "User-Agent": "okhttp/3.12.1",
     }
+    # 关键判据: 带凭据与不带凭据的响应是否相同。
+    # 相同 → Access 没有把这个 Token 关联到任何策略; 不同 → 凭据被识别, 问题在后续步骤。
     probes = [
-        ("GET /cdn-cgi/access/get-identity (带 Service Token)",
-         f"{base}/cdn-cgi/access/get-identity", token_headers),
         ("GET /warp (带 Service Token)", f"{base}/warp", token_headers),
         ("GET /warp (不带凭据, 对照组)", f"{base}/warp", {}),
     ]
 
-    identity_ok = False
+    seen = {}
     for label, url, headers in probes:
         status, hdrs, body = probe(url, headers)
         location = (hdrs.get("Location") or "") if hdrs else ""
@@ -140,30 +137,24 @@ def main():
         print(f"  location: {location[:180] or '(无)'}")
         print(f"  cookies : {cookie_names(hdrs) or '(无)'}")
         print(f"  body    : {(body[:300].strip() or '(空)')}")
+        seen[label] = (status, location)
 
-        if "get-identity" in label and status == 200:
-            try:
-                data = json.loads(body)
-            except json.JSONDecodeError:
-                data = {}
-            email = (data.get("identity") or {}).get("email") or data.get("email") or ""
-            print(f"  identity email: {email or '(未取到)'}")
-            identity_ok = True
+    with_token = seen["GET /warp (带 Service Token)"]
+    without_token = seen["GET /warp (不带凭据, 对照组)"]
+    identical = with_token == without_token
 
     print("\n=== 结论 ===")
-    if identity_ok:
-        print("  Service Token 本身有效(能换取身份)。")
-        print("  失败原因在 WARP 应用的设备注册权限: 需要一条 Action = Service Auth 的策略,")
-        print("  且 Include 规则覆盖这个 Service Token。仅 Allow 策略无效。")
-        print("  位置: Access controls → Applications → 类型为 WARP 的应用 → Policies。")
+    if identical:
+        print("  带凭据与不带凭据的响应完全相同 → Access 没有认可这个 Service Token。")
+        print("  最常见原因: Service Auth 策略加错了位置。它必须加在")
+        print("  Zero Trust → Team & Resources → Devices → Management 标签页 →")
+        print("  Device enrollment permissions → Manage → Policies 里,")
+        print("  而不是加在某个 Access 应用(Applications)的 Policies 里。")
+        print("  次要原因: Token 已删除/过期, 或 Secret 复制不完整。")
     else:
-        print("  Service Token 未被 Access 接受(连 get-identity 都跳登录页)。")
-        print("  按可能性排查:")
-        print("   1) CF_API_KEY 是否填成了 Cloudflare API Token(应为 Service Token 的 Client Secret)")
-        print("   2) Client Secret 是否复制完整(只在创建时显示一次, 建议重建一个)")
-        print("   3) CF_CLIENT_ID 是否完整(含末尾 .access)")
-        print("   4) 该 Service Token 是否已被删除或过期(Service Tokens 有有效期)")
-    return 0 if identity_ok else 1
+        print("  带凭据的响应与对照组不同 → 凭据已被 Access 识别。")
+        print("  如果仍未拿到 JWT, 请把上面的 status / location 发出来继续排查。")
+    return 0 if not identical else 1
 
 
 if __name__ == "__main__":
