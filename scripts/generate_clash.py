@@ -22,7 +22,7 @@ Cloudflare WARP / Zero Trust -> Clash (mihomo) 订阅生成器。
                    留空则注册普通 WARP
   CF_CLIENT_ID     Access Service Token 的 Client ID (形如 32位hex.access), 团队接入时必填
   CF_API_KEY       Access Service Token 的 Client Secret, 团队接入时必填
-  NUM_PROXIES      生成的节点数量, 默认 16 (普通 WARP 上限 53)
+  NUM_PROXIES      生成的节点数量, 默认 53 (普通 WARP 上限 53)
   CF_API_BASE      普通 WARP 注册 API, 默认 https://api.cloudflareclient.com/v0a4005/reg
   CF_ZT_API_BASE   Zero Trust 注册 API, 默认 https://api.devices.cloudflare.com
 """
@@ -719,9 +719,9 @@ def main():
             print("  注意: Client ID 常规形态是 32 位十六进制 + .access")
 
     try:
-        num_proxies = int(os.environ.get("NUM_PROXIES", "16"))
+        num_proxies = int(os.environ.get("NUM_PROXIES", "53"))
     except ValueError:
-        num_proxies = 16
+        num_proxies = 53
     if mode == "warp":
         num_proxies = max(1, min(num_proxies, 53))
     else:

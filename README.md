@@ -36,7 +36,7 @@ https://cdn.jsdelivr.net/gh/<用户名>/Turst_For_Clash@main/output/clash.yaml
    | `CF_ORGANIZATION` | Variables | 否 | Zero Trust 团队名，即 `xxx.cloudflareaccess.com` 中的 `xxx`；留空则注册普通 WARP |
    | `CF_CLIENT_ID` | Variables | 否 | Zero Trust Service Token 的 Client ID（团队接入时必填） |
    | `CF_API_KEY` | Variables 或 Secrets | 条件 | Zero Trust Service Token 的 Client Secret（团队接入时必填）；两处都配置时优先使用 Secrets |
-   | `NUM_PROXIES` | Variables | 否 | 生成的节点数量，默认 16，普通 WARP 模式上限 53 |
+   | `NUM_PROXIES` | Variables | 否 | 生成的节点数量，默认 53，普通 WARP 模式上限 53 |
 
    只用普通 WARP 时，上面所有变量都可以不配置。
 

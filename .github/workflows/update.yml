@@ -46,7 +46,7 @@ jobs:
         CF_CLIENT_ID: ${{ vars.CF_CLIENT_ID || secrets.CF_CLIENT_ID }}
         # Service Token 的 Client Secret (建议放 Secrets, 避免明文)
         CF_API_KEY: ${{ secrets.CF_API_KEY || vars.CF_API_KEY }}
-        # 生成的节点数量, 可选, 不设置时默认 16 (上限 53)
+        # 生成的节点数量, 可选, 不设置时默认 53 (上限 53)
         NUM_PROXIES: ${{ vars.NUM_PROXIES }}
         # 手动运行时勾选 force_new_keys 则注册新设备
         FORCE_NEW_KEYS: ${{ inputs.force_new_keys }}
@@ -63,7 +63,6 @@ jobs:
         fi
 
     - name: Commit and push
-      if: ${{ inputs.diagnose != true }}
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
