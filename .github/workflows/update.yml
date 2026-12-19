@@ -4,11 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       force_new_keys:
-        description: "强制注册新设备 (不复用缓存中的设备)"
-        type: boolean
-        default: false
-      diagnose:
-        description: "仅诊断 Zero Trust 凭据与策略(不注册设备)"
+        description: "强制注册新 MASQUE 设备 (不复用缓存中的设备)"
         type: boolean
         default: false
   schedule:
@@ -39,23 +35,11 @@ jobs:
 
     - name: Generate Clash config
       env:
-        # Zero Trust 团队名 (xxx.cloudflareaccess.com 中的 xxx), 留空则注册普通 WARP
-        # 放 Variables 或 Secrets 都可以
-        CF_ORGANIZATION: ${{ vars.CF_ORGANIZATION || secrets.CF_ORGANIZATION }}
-        # Service Token 的 Client ID (必须原样填, 含末尾的 .access)
-        CF_CLIENT_ID: ${{ vars.CF_CLIENT_ID || secrets.CF_CLIENT_ID }}
-        # Service Token 的 Client Secret (建议放 Secrets, 避免明文)
-        CF_API_KEY: ${{ secrets.CF_API_KEY || vars.CF_API_KEY }}
-        # 生成的节点数量, 可选, 不设置时默认 53 (上限 53)
-        NUM_PROXIES: ${{ vars.NUM_PROXIES }}
-        # 手动运行时勾选 force_new_keys 则注册新设备
+        # MASQUE 节点数量上限, 可选; 不设置时取全部服务器 x 端口组合(最大值)
+        NUM_MASQUE: ${{ vars.NUM_MASQUE }}
+        # 手动运行时勾选 force_new_keys 则注册新 MASQUE 设备
         FORCE_NEW_KEYS: ${{ inputs.force_new_keys }}
-        DIAGNOSE: ${{ inputs.diagnose }}
       run: |
-        if [ "$DIAGNOSE" = "true" ]; then
-          python scripts/diagnose.py
-          exit 0
-        fi
         if [ "$FORCE_NEW_KEYS" = "true" ]; then
           python scripts/generate_clash.py --force-new-keys
         else
