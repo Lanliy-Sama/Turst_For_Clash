@@ -1,109 +1,138 @@
 # Turst_For_Clash
 
-把 Cloudflare **Zero Trust** 的设备凭据转换为 Clash (mihomo) WireGuard 订阅，
-由 GitHub Actions 定时更新并托管在仓库的固定 URL 上。
+将 Cloudflare WARP / Zero Trust 设备凭据转换为 Clash (mihomo) WireGuard 订阅，
+通过 GitHub Actions 定时更新并托管在仓库内的固定 URL 上。
 
-本项目只支持 Zero Trust（团队接入），不提供普通 WARP 模式。
+支持两种模式：
+
+- **普通 WARP**（默认）：不配置任何 Zero Trust 变量即可运行；
+- **Zero Trust 团队接入**：配置 `CF_ORGANIZATION` + Service Token 后，设备加入团队。
 
 ## 固定订阅地址
 
-```
-https://raw.githubusercontent.com/Lanliy-Sama/Turst_For_Clash/main/output/clash.yaml
-```
-
-CDN 加速：
+推送到 GitHub 后，订阅地址为（把 `<用户名>` 换成你的 GitHub 用户名）：
 
 ```
-https://cdn.jsdelivr.net/gh/Lanliy-Sama/Turst_For_Clash@main/output/clash.yaml
+https://raw.githubusercontent.com/<用户名>/Turst_For_Clash/main/output/clash.yaml
 ```
 
-## 需要配置的变量
+也可以用 CDN 加速地址：
 
-仓库 **Settings → Secrets and variables → Actions**：
+```
+https://cdn.jsdelivr.net/gh/<用户名>/Turst_For_Clash@main/output/clash.yaml
+```
 
-| 名称 | 位置 | 必填 | 说明 |
-|------|------|------|------|
-| `CF_ORGANIZATION` | Variables 或 Secrets | 是 | 团队名，即 `xxx.cloudflareaccess.com` 中的 `xxx`（也可直接粘贴完整域名） |
-| `CF_CLIENT_ID` | Variables 或 Secrets | 是 | Service Token 的 Client ID，形如 `32位十六进制.access` |
-| `CF_API_KEY` | Secrets（推荐） | 是 | Service Token 的 Client Secret |
-| `NUM_PROXIES` | Variables | 否 | 生成的节点数量上限，默认 16 |
+> 提示：仓库建议设为 **Private**（订阅里含设备私钥）。Private 仓库的 raw 地址
+> 需要带 token 才能访问；如果想让 Clash 直接订阅，可以把 `output/` 通过
+> GitHub Pages 分支发布，或配合 Cloudflare Workers 反代 raw 地址。
 
-Service Token 在 **Access controls → Service credentials → Service Tokens** 创建，
-Client Secret 只在创建成功时显示一次。
+## 部署步骤
 
-## 服务端必须满足的两件事
+1. 在 GitHub 上新建仓库并推送本目录。
+2. 打开仓库 **Settings → Secrets and variables → Actions**：
 
-脚本会自己换 JWT 并注册设备，但下面两条**必须**在 Cloudflare 控制台配好，
-否则 Access 会把请求当匿名访问、跳转到身份登录页（表现为“取不到 JWT”）。
+   | 名称 | 位置 | 必填 | 说明 |
+   |------|------|------|------|
+   | `CF_ORGANIZATION` | Variables | 否 | Zero Trust 团队名，即 `xxx.cloudflareaccess.com` 中的 `xxx`；留空则注册普通 WARP |
+   | `CF_CLIENT_ID` | Variables | 否 | Zero Trust Service Token 的 Client ID（团队接入时必填） |
+   | `CF_API_KEY` | Variables 或 Secrets | 条件 | Zero Trust Service Token 的 Client Secret（团队接入时必填）；两处都配置时优先使用 Secrets |
+   | `NUM_PROXIES` | Variables | 否 | 生成的节点数量，默认 16，普通 WARP 模式上限 53 |
 
-### 1. Device enrollment permissions 里有 Service Auth 策略
+   只用普通 WARP 时，上面所有变量都可以不配置。
 
-> 注意路径：策略加在 **Device enrollment permissions** 里，
-> **不是** Access applications 的 Policies。加错位置是最常见原因。
+Service Token 在 Zero Trust 控制台 **Access controls → Service credentials → Service Tokens**
+创建（创建时无需选择权限）。注意：Client Secret 只在创建成功后显示一次，请立即复制保存。
 
-1. Zero Trust → **Team & Resources → Devices**，切到 **Management** 标签页
-2. **Device enrollment permissions** 区块点 **Manage**
-3. **Policies** 标签 → **Create new policy**
+3. 运行一次 Action（**Actions → Update Clash Config → Run workflow**），
+   之后会每 12 小时自动刷新。
+4. 在 Clash / mihomo / Clash Verge 中添加上面的订阅地址。
+
+## Zero Trust 前置条件（用团队模式时必读）
+
+只用普通 WARP 可以跳过本节。若设置了 `CF_ORGANIZATION`，则下面两条**必须同时成立**，
+否则 Access 会把请求当成普通浏览器访问、302 到身份登录页，日志报“团队接入页中没有找到 JWT”。
+
+**1. 设备注册权限里要有 Service Auth 策略**
+
+> 注意路径：Service Auth 策略加在 **Device enrollment permissions** 里，
+> **不是**加在 Access applications 的 Policies 里。加错位置是「找不到 JWT」最常见的原因。
+
+1. Zero Trust 控制台 → **Team & Resources → Devices**，切到 **Management** 标签页
+2. 在 **Device enrollment permissions** 区块点 **Manage**
+3. 进入 **Policies** 标签 → **Create new policy**
 4. **Action** 选 `Service Auth`
-5. **Selector** 选 `Any Access Service Token`，或 `Service Token` 并选中你的 Token
+5. **Selector** 二选一：
+   - `Any Access Service Token`（允许所有 Service Token），或
+   - `Service Token` → 选中你创建的那个
+
+   | Rule Action  | Rule type | Selector      | Value         |
+   |--------------|-----------|---------------|---------------|
+   | Service Auth | Include   | Service Token | `<Token 名称>` |
+
 6. 保存策略
-7. 回到 **Device enrollment permissions**，把该策略**加入列表**，再点 **Save**
+7. 回到 **Device enrollment permissions**，把新策略**加入权限列表**
+8. 点 **Save**
 
-`Allow` 不能替代 `Service Auth`。注册成功的设备会出现在 Devices 列表，
-邮箱为 `non_identity@<团队名>.cloudflareaccess.com`。
+注意：`Allow` 策略不能替代 `Service Auth`。注册成功的设备会出现在
+**Team & Resources → Devices**，邮箱为 `non_identity@<团队名>.cloudflareaccess.com`。
 
-### 2. Service Token 与团队属于同一个 Cloudflare 账号
+**2. 凭据必须完整**
 
-Client ID 必须是该团队所在 Zero Trust 组织里创建的 Token。
-若组织绑定了自定义域名，Access 登录域名不是 `<team>.cloudflareaccess.com`，
-此时需要改用自定义域名。
+| 项 | 格式 | 易错点 |
+|----|------|--------|
+| Client ID | `10d236528f8f17da4b63960162e9d102.access` | 末尾 `.access` 属于 ID 本身，**不能删** |
+| Client Secret | 64 位十六进制，或新格式 `cfast_` 开头 | 只在创建时显示一次，复制不全最常见 |
 
-## 排障：怎么判断卡在哪一步
+**怎么判断卡在哪一步**：Action 勾选 `diagnose` 会运行 `scripts/diagnose.py`，
+打印凭据形态和两个端点（带/不带 Service Token）的响应。
 
-勾选 `diagnose` 运行 workflow，或本地运行 `python scripts/diagnose.py`。它会打印：
+- 带凭据与不带凭据的响应**完全相同** → Access 没认可这个 Token，就是本节第 1、2 条的问题
+- 带凭据的响应**不同**（例如拿到 `CF_Authorization`） → 凭据已通过，问题在注册终点
 
-- 凭据形态（长度、前缀，**不打印内容**）
-- 正确凭据与**错误 Secret** 两次请求的 HTTP 状态与跳转路径
-
-判读：
-
-| 现象 | 含义 |
-|------|------|
-| 正确凭据 HTTP 302 → `com.cloudflare.warp://...token=` | 成功，拿到 JWT |
-| 正确凭据 HTTP 403 | Token 无效、被删除或已过期 |
-| 正确与错误凭据都 302 → `/cdn-cgi/access/login/` | Access 没在校验该 Token：策略缺失或 Token 不属于该账号 |
+脚本不会打印凭据内容。
 
 ## 工作原理
 
-1. 生成 X25519 密钥对（RFC7748 钳位）。
-2. `GET https://<team>.cloudflareaccess.com/warp`，带
-   `CF-Access-Client-Id` / `CF-Access-Client-Secret`，从 302 跳转的
-   `token=` 参数取出 Access JWT（有效期约 60 秒）。
-3. 立即 `POST https://api.devices.cloudflare.com/v0/reg`，带
-   `Cf-Access-Jwt-Assertion: <JWT>`，请求体 `{"type":"linux","key":"<公钥>"}`。
-4. 用响应里的 `config.interface.addresses`（设备内网地址）、
-   `config.peers[0].public_key`（对端公钥）、
-   `config.peers[0].endpoint`（边缘地址 + 端口列表）生成 Clash WireGuard 节点。
-5. 设备凭据缓存到 `cache/keys.json`，后续运行复用，避免重复注册。
+- `scripts/generate_clash.py` 调用 Cloudflare 的设备注册 API：
+  - 不设 Zero Trust 变量 → 走消费者版终点
+    (`api.cloudflareclient.com/v0a4005/reg`)，注册普通 WARP 设备；
+  - 设置 `CF_ORGANIZATION` + Service Token → 先用 Service Token
+    （`CF-Access-Client-Id` / `CF-Access-Client-Secret` 请求头）访问
+    `https://<团队名>.cloudflareaccess.com/warp`，从 302 响应的
+    `Set-Cookie: CF_Authorization=`（或 `Location`）取出约 60 秒有效的短期 JWT，
+    再把它放在注册请求的 `CF-Access-Jwt-Assertion` 头中。注册会请求
+    Zero Trust 专用终点 `api.devices.cloudflare.com/v0/reg`。
+  - 注册响应中的 `client_id` 转为 WireGuard 的 `reserved` 字段
+    （Zero Trust 设备可能不返回 `client_id`，此时不带 `reserved`），
+    `private_key` / 接口地址来自注册结果，对端公钥为 Cloudflare 固定值。
+- 同一台设备的凭据缓存在 `cache/keys.json` 并随仓库提交，避免每次运行
+  都注册新设备（普通 WARP 与 Zero Trust 分开缓存）；需要强制换设备时手动
+  Run workflow 并勾选 `force_new_keys`（或清空 `cache/keys.json`）。
+- 每台设备生成多个节点：不同 WARP 边缘 IP（IPv4/IPv6）× 已知可用端口，
+  第一个节点固定为官方域名 `engage.cloudflareclient.com:2408`。
+  普通 WARP 模式下节点由已知网段随机组合补齐；Zero Trust 模式下节点由
+  服务端返回的真实端点与端口展开。
+- 生成完整配置写入 `output/clash.yaml`，Action 提交回仓库，形成固定 URL。
 
 ## 本地运行
 
 ```bash
 pip install -r requirements.txt
-set CF_ORGANIZATION=xxx
-set CF_CLIENT_ID=xxx.access
-set CF_API_KEY=xxx
-python scripts/generate_clash.py
+python scripts/generate_clash.py            # 普通 WARP
+CF_ORGANIZATION=xxx CF_CLIENT_ID=... CF_API_KEY=... python scripts/generate_clash.py
 ```
 
-需要系统里有 `curl`（Windows 10 1803+ 自带）。
+## 自定义规则/分组
+
+编辑 `config/template.yml`，其中的键会覆盖默认配置（`proxies`、
+`proxy-groups` 由脚本自动生成，写在这里会被覆盖，请勿使用）。
 
 ## 目录结构
 
 ```
 .github/workflows/update.yml   # 定时生成并提交配置
-scripts/generate_clash.py      # Zero Trust 注册 + 生成 Clash 配置
-scripts/diagnose.py            # 凭据与策略诊断
+scripts/generate_clash.py      # 注册设备 + 生成 Clash 配置
+scripts/diagnose.py            # Zero Trust 凭据诊断（可选）
 config/template.yml            # 可选的自定义配置模板
 output/clash.yaml              # 生成的订阅（固定 URL 托管点）
 cache/keys.json                # 设备凭据缓存
@@ -111,5 +140,5 @@ cache/keys.json                # 设备凭据缓存
 
 ## 安全提醒
 
-- `CF_API_KEY` 放 **Secrets**，不要写进代码。
-- `cache/keys.json` 与 `output/clash.yaml` 含设备私钥，仓库建议设为 Private。
+- `CF_API_KEY` 建议放在 **Secrets** 中（放在 Variables 也可用，但会以明文显示），不要写进代码或缓存。
+- `cache/keys.json` 与 `output/clash.yaml` 含设备私钥，仓库请设为 Private。

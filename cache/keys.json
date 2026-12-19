@@ -1,0 +1,28 @@
+[
+  {
+    "mode": "warp",
+    "team": "",
+    "device_id": "0438e9e0-d9e9-44d6-b66e-c5a75274c161",
+    "private_key": "mPWGwUA6w6vnkK/QX8+bodzVBEsfRrWDJ8wWjra5/nI=",
+    "peer_public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+    "reserved": [
+      212,
+      73,
+      144
+    ],
+    "ipv4": "172.16.0.2/32",
+    "ipv6": "2606:4700:110:81cf:7d2b:2840:6d1d:c8ab/128",
+    "endpoint": {
+      "v4": "162.159.192.2:0",
+      "v6": "[2606:4700:d0::a29f:c002]:0",
+      "host": "engage.cloudflareclient.com:2408",
+      "ports": [
+        2408,
+        500,
+        1701,
+        4500
+      ]
+    },
+    "created_at": "2026-12-19T16:51:26Z"
+  }
+]
